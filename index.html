@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mic Karaoke</title>
+<style>
+:root{color-scheme:light dark;--bg:#f3f1fb;--fg:#1d1238;--card:#fff;--hot:#c4126a}
+@media(prefers-color-scheme:dark){:root{--bg:#160d2b;--fg:#f3f1fb;--card:#241643}}
+body{font-family:system-ui,sans-serif;background:var(--bg);color:var(--fg);max-width:480px;margin:auto;padding:16px}
+section{background:var(--card);border-radius:16px;padding:14px;margin:12px 0}
+button,input,select,a.b{font:inherit;box-sizing:border-box}
+button,a.b{display:block;width:100%;padding:13px;margin:8px 0;border:0;border-radius:10px;background:var(--hot);color:#fff;text-align:center;text-decoration:none}
+button:disabled{opacity:.4}
+input,select{width:100%;margin:6px 0;min-height:36px}
+input[type=range]{accent-color:var(--hot)}
+meter{width:100%;height:20px}
+label{display:block;margin-top:8px}
+iframe{width:100%;aspect-ratio:16/9;border:0;border-radius:10px}
+audio{width:100%}
+</style>
+</head>
+<body>
+<h1>🎤 Mic Karaoke</h1>
+
+<section>
+<div id="player"></div>
+<input id="q" placeholder="Judul lagu, atau tempel link YouTube" aria-label="Judul lagu atau link YouTube">
+<button id="play">Cari atau putar</button>
+</section>
+
+<section>
+<button id="mic">Nyalakan mic</button>
+<meter id="level" min="0" max="1" aria-label="Level suara"></meter>
+<p id="status" role="status">Pakai kabel ke speaker agar tidak terlambat.</p>
+<label>Pilih mikrofon<select id="device"><option value="">Bawaan</option></select></label>
+<label>Volume<input type="range" id="vol" min="0" max="3" step="0.1" value="1"></label>
+<label>Bass<input type="range" id="bass" min="-12" max="12" step="1" value="0"></label>
+<label>Treble<input type="range" id="treble" min="-12" max="12" step="1" value="0"></label>
+<label>Gema<input type="range" id="echo" min="0" max="0.8" step="0.05" value="0.3"></label>
+<label>Jarak gema<input type="range" id="time" min="0.05" max="0.6" step="0.01" value="0.18"></label>
+<label>Reverb (ruangan)<input type="range" id="reverb" min="0" max="1" step="0.05" value="0.2"></label>
+<button id="reset">Kembalikan pengaturan awal</button>
+</section>
+
+<section>
+<button id="rec" disabled>Rekam suara</button>
+<div id="result"></div>
+<p>Rekaman hanya berisi suara dari mic, tanpa musik YouTube (kecuali yang tertangkap mic).</p>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+const ids = ['vol','bass','treble','echo','time','reverb'];
+let ctx, stream, nodes, recorder, lock, busy = false;
+
+try { const s = JSON.parse(localStorage.getItem('karaoke') || '{}'); ids.forEach(i => { if (i in s) $(i).value = s[i]; }); } catch (e) {}
+
+function apply() {
+  try { localStorage.setItem('karaoke', JSON.stringify(Object.fromEntries(ids.map(i => [i, $(i).value])))); } catch (e) {}
+  if (!nodes) return;
+  nodes.vol.gain.value = +$('vol').value;
+  nodes.bass.gain.value = +$('bass').value;
+  nodes.treble.gain.value = +$('treble').value;
+  nodes.echo.gain.value = +$('echo').value;
+  nodes.delay.delayTime.value = +$('time').value;
+  nodes.reverb.gain.value = +$('reverb').value;
+}
+ids.forEach(i => $(i).oninput = apply);
+$('reset').onclick = () => { ids.forEach(i => $(i).value = $(i).defaultValue); apply(); };
+
+function room(c) {
+  const buf = c.createBuffer(2, c.sampleRate * 1.8, c.sampleRate);
+  for (let ch = 0; ch < 2; ch++) {
+    const d = buf.getChannelData(ch);
+    for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / d.length, 3);
+  }
+  return buf;
+}
+
+async function start() {
+  const audio = {echoCancellation:false, noiseSuppression:false, autoGainControl:false};
+  if ($('device').value) audio.deviceId = {exact: $('device').value};
+  stream = await navigator.mediaDevices.getUserMedia({audio});
+  ctx = new AudioContext({latencyHint:'interactive'});
+  await ctx.resume();
+  const src = ctx.createMediaStreamSource(stream);
+  const n = nodes = {
+    bass: ctx.createBiquadFilter(), treble: ctx.createBiquadFilter(), vol: ctx.createGain(),
+    delay: ctx.createDelay(1), feedback: ctx.createGain(), echo: ctx.createGain(),
+    conv: ctx.createConvolver(), reverb: ctx.createGain(),
+    comp: ctx.createDynamicsCompressor(), meter: ctx.createAnalyser(), out: ctx.createMediaStreamDestination()
+  };
+  n.bass.type = 'lowshelf'; n.bass.frequency.value = 200;
+  n.treble.type = 'highshelf'; n.treble.frequency.value = 3000;
+  n.feedback.gain.value = 0.35; n.conv.buffer = room(ctx);
+  src.connect(n.bass).connect(n.treble).connect(n.vol);
+  n.vol.connect(n.comp);
+  n.vol.connect(n.delay); n.delay.connect(n.feedback).connect(n.delay); n.delay.connect(n.echo).connect(n.comp);
+  n.vol.connect(n.conv).connect(n.reverb).connect(n.comp);
+  n.comp.connect(ctx.destination); n.comp.connect(n.meter); n.comp.connect(n.out);
+  apply();
+  const data = new Float32Array(n.meter.fftSize);
+  (function draw() {
+    if (nodes !== n) return;
+    n.meter.getFloatTimeDomainData(data);
+    $('level').value = Math.min(1, Math.max(...data.map(Math.abs)));
+    requestAnimationFrame(draw);
+  })();
+  $('mic').textContent = 'Matikan mic';
+  $('status').textContent = 'Mic aktif. Silakan bernyanyi!';
+  $('rec').disabled = !window.MediaRecorder;
+  keepAwake();
+  listDevices().catch(() => {});
+}
+
+function stop() {
+  if (recorder && recorder.state === 'recording') recorder.stop();
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  if (ctx) ctx.close();
+  if (lock) lock.release().catch(() => {});
+  ctx = stream = nodes = lock = null;
+  $('level').value = 0;
+  $('mic').textContent = 'Nyalakan mic';
+  $('status').textContent = 'Mic mati.';
+  $('rec').disabled = true;
+}
+
+async function toggle() {
+  if (busy) return;
+  busy = true;
+  try { if (ctx) stop(); else await start(); }
+  catch (e) { stop(); $('status').textContent = 'Mic gagal dibuka. Izinkan mikrofon, buka lewat https, atau pilih mic "Bawaan".'; }
+  busy = false;
+}
+$('mic').onclick = toggle;
+$('device').onchange = async () => { if (ctx && !busy) { stop(); await toggle(); } };
+
+async function listDevices() {
+  const current = $('device').value;
+  const list = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput' && d.deviceId);
+  $('device').replaceChildren(new Option('Bawaan', ''), ...list.map((d, i) => new Option(d.label || 'Mic ' + (i + 1), d.deviceId)));
+  $('device').value = current;
+}
+
+async function keepAwake() {
+  try { lock = await navigator.wakeLock.request('screen'); } catch (e) {}
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && ctx) { ctx.resume(); keepAwake(); }
+});
+
+$('rec').onclick = () => {
+  if (recorder && recorder.state === 'recording') return recorder.stop();
+  const chunks = [];
+  const r = recorder = new MediaRecorder(nodes.out.stream);
+  r.ondataavailable = e => chunks.push(e.data);
+  r.onstop = () => {
+    const blob = new Blob(chunks, {type: r.mimeType});
+    const url = URL.createObjectURL(blob);
+    const player = new Audio(url); player.controls = true;
+    const a = document.createElement('a');
+    a.className = 'b'; a.href = url; a.textContent = 'Unduh rekaman';
+    a.download = 'karaoke.' + (r.mimeType.includes('mp4') ? 'm4a' : 'webm');
+    $('result').replaceChildren(player, a);
+    $('rec').textContent = 'Rekam suara';
+  };
+  r.start();
+  $('rec').textContent = 'Berhenti merekam';
+};
+
+$('play').onclick = () => {
+  const text = $('q').value.trim();
+  if (!text) return;
+  const m = text.match(/(?:youtu\.be\/|[?&]v=|\/shorts\/|\/live\/|\/embed\/)([\w-]{11})/);
+  if (!m) return void window.open('https://www.youtube.com/results?search_query=' + encodeURIComponent(text + ' karaoke'), '_blank', 'noopener');
+  const f = document.createElement('iframe');
+  f.src = 'https://www.youtube.com/embed/' + m[1] + '?autoplay=1&playsinline=1';
+  f.allow = 'autoplay; encrypted-media; fullscreen';
+  f.title = 'Video karaoke';
+  $('player').replaceChildren(f);
+};
+$('q').onkeydown = e => { if (e.key === 'Enter') $('play').click(); };
+</script>
+</body>
+</html>
